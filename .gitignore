@@ -1,0 +1,18 @@
+node_modules/
+dist/
+web/dist/
+
+# .env.production 등 변형까지 막고 예시 파일만 허용
+.env*
+!.env.example
+
+# 자격증명·런타임 데이터
+.tokens/
+data/
+logs/
+*.log
+
+# 배포 산출물 (릴리스로만 배포)
+build/
+
+.DS_Store

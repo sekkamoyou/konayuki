@@ -1,0 +1,107 @@
+name: release
+
+# v0.1.0 같은 태그를 푸시하면 Windows 러너에서 배포본을 만들어 릴리스에 첨부한다.
+# 수동 실행(workflow_dispatch)도 가능하며 그때는 릴리스를 만들지 않고 아티팩트만 남긴다.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows-bundle:
+    # Windows 에서 직접 빌드하므로 네이티브 모듈 정합성이 보장되고
+    # PowerShell 스크립트도 실제 환경에서 검증된다.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - run: npm ci
+
+      - name: 검증
+        run: |
+          npm run neyuki:check
+          npm run typecheck
+          npm test
+
+      - name: 배포본 생성
+        run: npm run package
+
+      - name: 배포본 스모크 검증
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          $zips = @(Get-ChildItem build\*.zip)
+          if ($zips.Count -ne 1) { throw "배포 ZIP이 하나 있어야 합니다." }
+          $verify = Join-Path $env:RUNNER_TEMP "konayuki verification"
+          Expand-Archive -LiteralPath $zips[0].FullName -DestinationPath $verify
+          $root = Join-Path $verify "konayuki"
+          foreach ($private in @(".env", ".tokens", "data", "logs")) {
+            if (Test-Path (Join-Path $root $private)) { throw "배포본에 로컬 데이터가 포함되었습니다. $private" }
+          }
+          $requiredFiles = @(
+            ".env.example", "node.exe", "package.json", "LICENSE", "README.txt", "THIRD_PARTY_NOTICES.md",
+            "start.bat", "konayuki.vbs", "install-service.bat", "scripts\run-bot.ps1", "scripts\install-service.ps1",
+            "dist\index.js", "web\dist\index.html", "node_modules\better-sqlite3\prebuilds\win32-x64.node",
+            "THIRD_PARTY_LICENSES\NODE-LICENSE.txt", "THIRD_PARTY_LICENSES\NEYUKI-LICENSE.txt",
+            "THIRD_PARTY_LICENSES\PRETENDARD-JP-OFL-1.1.txt", "THIRD_PARTY_LICENSES\WEB-BUNDLE-LICENSES.md",
+            "THIRD_PARTY_LICENSES\VITE-LICENSE.md", "THIRD_PARTY_LICENSES\ROLLDOWN-LICENSE.txt", "THIRD_PARTY_LICENSES\APACHE-2.0.txt"
+          )
+          foreach ($file in $requiredFiles) {
+            if (-not (Test-Path (Join-Path $root $file) -PathType Leaf)) { throw "필수 파일 누락: $file" }
+          }
+
+          Copy-Item "$root\.env.example" "$root\.env"
+          $placeholder = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File scripts\run-bot.ps1' -WorkingDirectory $root -PassThru -Wait
+          if ($placeholder.ExitCode -ne 1 -or -not (Select-String -Path "$root\logs\konayuki.log" -SimpleMatch "DASHBOARD_TOKEN" -Quiet)) {
+            throw "기본 예시 DASHBOARD_TOKEN으로 기동이 거부되어야 합니다."
+          }
+
+          $fixture = Join-Path $verify "wrapper fixture"
+          New-Item -ItemType Directory -Path "$fixture\scripts", "$fixture\dist" | Out-Null
+          Copy-Item "$root\scripts\run-bot.ps1" "$fixture\scripts\run-bot.ps1"
+          Set-Content "$fixture\dist\index.js" "console.error('stderr-smoke'); console.log('stdout-smoke'); process.exitCode = 23;"
+          $wrapper = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File scripts\run-bot.ps1' -WorkingDirectory $fixture -PassThru -Wait
+          $log = Get-Content "$fixture\logs\konayuki.log" -Raw
+          if ($wrapper.ExitCode -ne 23 -or $log -notmatch '(?s)stderr-smoke.*stdout-smoke') { throw "PowerShell 5.1 실행 래퍼 검증 실패" }
+
+          $token = [guid]::NewGuid().ToString('N')
+          Set-Content "$root\.env" "DASHBOARD_TOKEN=$token" -Encoding ascii
+          $bot = Start-Process -FilePath "$root\node.exe" -ArgumentList 'dist\index.js' -WorkingDirectory $root -PassThru -RedirectStandardOutput "$verify\stdout.log" -RedirectStandardError "$verify\stderr.log"
+          try {
+            $base = "http://127.0.0.1:3117"
+            $status = $null
+            for ($attempt = 0; $attempt -lt 25 -and -not $bot.HasExited; $attempt++) {
+              try {
+                $status = Invoke-RestMethod "$base/api/status" -Headers @{ Authorization = "Bearer $token" } -TimeoutSec 2
+                break
+              } catch { Start-Sleep -Milliseconds 400 }
+            }
+            if (-not $status.active -or -not (Test-Path "$root\data\konayuki.db" -PathType Leaf)) { throw "배포본이 대시보드와 SQLite를 초기화하지 못했습니다." }
+            if ((Invoke-WebRequest "$base/api/status" -SkipHttpErrorCheck).StatusCode -ne 401) { throw "대시보드 인증 검증 실패" }
+            if ((Invoke-WebRequest $base).Content -notmatch "konayuki 대시보드") { throw "대시보드 UI 서빙 실패" }
+          } finally {
+            if (-not $bot.HasExited) { Stop-Process -Id $bot.Id }
+            Get-Content "$verify\stdout.log", "$verify\stderr.log"
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: konayuki-win-x64
+          path: build/*.zip
+          if-no-files-found: error
+
+      - name: 릴리스에 첨부
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: build/*.zip
+          generate_release_notes: true
