@@ -24,8 +24,8 @@ export class AdapterFactory {
     const adapters: Partial<Record<Platform, ChatAdapter>> = {};
     const viewerCountEnabled = this.viewerCountEnabled ?? settings.viewerCountEnabled;
     if (config.twitch && settings.platformEnabled.twitch) adapters.twitch = new TwitchAdapter(config.twitch, (viewers) => this.bot.state.setViewers("twitch", viewers), viewerCountEnabled);
-    if (config.chzzk && settings.platformEnabled.chzzk) adapters.chzzk = new ChzzkAdapter(config.chzzk, (viewers) => this.bot.state.setViewers("chzzk", (this.viewerCountEnabled ?? settings.viewerCountEnabled) ? viewers : undefined), (message) => this.bot.state.setPlatform("chzzk", "error", message));
-    if (config.youtube && settings.platformEnabled.youtube) adapters.youtube = new YouTubeAdapter({ ...config.youtube, pollingEnabled: this.youtubePollingEnabled ?? settings.youtubePollingEnabled }, (kind) => this.bot.state.recordYouTubeCall(kind), (streams) => this.bot.state.setYouTubeStreams(streams), (viewers) => this.bot.state.setViewers("youtube", viewers), viewerCountEnabled, (message) => this.bot.state.setPlatform("youtube", "error", message));
+    if (config.chzzk && settings.platformEnabled.chzzk) adapters.chzzk = new ChzzkAdapter(config.chzzk, (viewers) => this.bot.state.setViewers("chzzk", (this.viewerCountEnabled ?? settings.viewerCountEnabled) ? viewers : undefined));
+    if (config.youtube && settings.platformEnabled.youtube) adapters.youtube = new YouTubeAdapter({ ...config.youtube, pollingEnabled: this.youtubePollingEnabled ?? settings.youtubePollingEnabled }, (kind) => this.bot.state.recordYouTubeCall(kind), (streams) => this.bot.state.setYouTubeStreams(streams), (viewers) => this.bot.state.setViewers("youtube", viewers), viewerCountEnabled);
     return adapters;
   }
 

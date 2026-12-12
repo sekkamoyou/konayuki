@@ -1,7 +1,11 @@
 import { EventEmitter } from "node:events";
 import type { Platform, UnifiedMessage } from "./types.js";
+import type { CommandStore } from "./commandStore.js";
+import { createLogger } from "../utils/logger.js";
 
-export type AdapterConnectionState = "connected" | "disconnected" | "reconnecting" | "unconfigured" | "error";
+const log = createLogger("state");
+
+export type AdapterConnectionState = "connected" | "readonly" | "disconnected" | "reconnecting" | "unconfigured" | "error";
 
 export interface PlatformStatus {
   state: AdapterConnectionState;
@@ -88,6 +92,7 @@ const EMPTY_QUOTA = { discoverCalls: 0, viewerCalls: 0, listCalls: 0, insertCall
 export class StateStore extends EventEmitter {
   private readonly startedAt = new Date();
   private readonly dayTimer: NodeJS.Timeout;
+  private messageTimer?: NodeJS.Timeout;
   private readonly platforms: Record<Platform, PlatformStatus> = {
     twitch: { state: "unconfigured", receivedMessages: 0, updatedAt: new Date().toISOString() },
     chzzk: { state: "unconfigured", receivedMessages: 0, updatedAt: new Date().toISOString() },
@@ -97,9 +102,10 @@ export class StateStore extends EventEmitter {
   private youtubeStreams: YouTubeStreamStatus[] = [];
 
   /** today 를 주입할 수 있게 열어 두어 날짜 경계 동작을 테스트한다. */
-  constructor(private readonly today: () => string = pacificQuotaDay) {
+  constructor(private readonly today: () => string = pacificQuotaDay,
+    private readonly quotaStore?: Pick<CommandStore, "loadQuota" | "saveQuota">) {
     super();
-    this.youtubeQuota.day = today();
+    this.rollQuotaDay();
     // 봇이 켜진 채로 자정을 넘기는 경우를 위해 주기적으로 확인한다.
     this.dayTimer = setInterval(() => {
       if (this.rollQuotaDay()) this.emit("change", this.snapshot());
@@ -110,13 +116,14 @@ export class StateStore extends EventEmitter {
   /** 프로세스를 붙잡지 않도록 타이머를 정리한다. */
   dispose(): void {
     clearInterval(this.dayTimer);
+    clearTimeout(this.messageTimer);
   }
 
   /** 태평양시 날짜가 바뀌었으면 쿼터 집계를 비운다. 비웠으면 true. */
   private rollQuotaDay(): boolean {
     const day = this.today();
     if (day === this.youtubeQuota.day) return false;
-    this.youtubeQuota = { ...EMPTY_QUOTA, day };
+    this.youtubeQuota = this.quotaStore?.loadQuota(day) ?? { ...EMPTY_QUOTA, day };
     return true;
   }
 
@@ -125,7 +132,7 @@ export class StateStore extends EventEmitter {
     this.platforms[platform] = {
       ...current,
       state,
-      lastError: error ? String(error) : state === "connected" ? undefined : current.lastError,
+      lastError: error ? String(error) : state === "connected" || state === "readonly" ? undefined : current.lastError,
       updatedAt: new Date().toISOString(),
     };
     this.emit("change", this.snapshot());
@@ -135,7 +142,11 @@ export class StateStore extends EventEmitter {
     const current = this.platforms[message.platform];
     this.platforms[message.platform] = { ...current, receivedMessages: current.receivedMessages + 1, updatedAt: new Date().toISOString() };
     this.emit("message", message);
-    this.emit("change", this.snapshot());
+    // 채팅 본문은 즉시 전달하고 수신 건수는 초당 최대 네 번 모아서 보낸다.
+    this.messageTimer ??= setTimeout(() => {
+      this.messageTimer = undefined;
+      this.emit("change", this.snapshot());
+    }, 250).unref();
   }
 
   recordYouTubeCall(kind: YouTubeCallKind): void {
@@ -149,6 +160,8 @@ export class StateStore extends EventEmitter {
       this.youtubeQuota.viewerCalls * YOUTUBE_UNIT_COST.viewers +
       this.youtubeQuota.listCalls * YOUTUBE_UNIT_COST.list +
       this.youtubeQuota.insertCalls * YOUTUBE_UNIT_COST.insert;
+    try { this.quotaStore?.saveQuota(this.youtubeQuota); }
+    catch (error) { log.warn("YouTube 사용량 저장 실패", error); }
     this.emit("change", this.snapshot());
   }
 

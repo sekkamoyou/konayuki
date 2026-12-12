@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Platform } from "./types.js";
+import type { YouTubeQuota } from "./state.js";
 
 export interface CustomCommand {
   id: number;
@@ -41,11 +42,21 @@ export class CommandStore {
       );
       CREATE TABLE IF NOT EXISTS builtin_commands (name TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1);
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS youtube_quota (day TEXT PRIMARY KEY, totals TEXT NOT NULL);
     `);
     this.migrate();
   }
 
   close(): void { this.db.close(); }
+
+  loadQuota(day: string): YouTubeQuota | undefined {
+    const totals = this.db.prepare("SELECT totals FROM youtube_quota WHERE day=?").pluck().get(day);
+    return typeof totals === "string" ? JSON.parse(totals) as YouTubeQuota : undefined;
+  }
+
+  saveQuota(quota: YouTubeQuota): void {
+    this.db.prepare("INSERT OR REPLACE INTO youtube_quota (day, totals) VALUES (?, ?)").run(quota.day, JSON.stringify(quota));
+  }
 
   /** 이전 버전 DB 에 없던 컬럼을 채운다. CREATE TABLE IF NOT EXISTS 로는 컬럼이 추가되지 않는다. */
   private migrate(): void {

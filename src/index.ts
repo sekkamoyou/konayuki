@@ -4,6 +4,7 @@ import { AdapterFactory } from "./core/adapterFactory.js";
 import { Bot } from "./core/bot.js";
 import { CommandStore } from "./core/commandStore.js";
 import { CredentialStore } from "./core/credentialStore.js";
+import { StateStore } from "./core/state.js";
 import { startDashboard } from "./server.js";
 import { createLogger } from "./utils/logger.js";
 import { startWindowsTray } from "./tray.js";
@@ -20,7 +21,7 @@ async function main(): Promise<void> {
   const getConfig = () => resolveConfig(envConfig, credentials);
   const getSettings = () => store.getSettings(envConfig.prefix, envConfig.youtubePollingEnabled);
   const settings = getSettings();
-  const bot = new Bot(settings.prefix, store);
+  const bot = new Bot(settings.prefix, store, new StateStore(undefined, store));
   for (const command of builtinCommands) bot.registerCommand(command);
   bot.registerCommand(createHelpCommand(() => bot.commands));
   const factory = new AdapterFactory(bot);

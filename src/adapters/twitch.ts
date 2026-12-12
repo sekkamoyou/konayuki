@@ -3,7 +3,7 @@ import { RefreshingAuthProvider, type AccessToken } from "@twurple/auth";
 import { EventSubWsListener } from "@twurple/eventsub-ws";
 import type { TwitchConfig } from "../config.js";
 import { TokenStore } from "../core/tokenStore.js";
-import type { ChatAdapter, UnifiedMessage } from "../core/types.js";
+import type { AdapterStatusHandler, ChatAdapter, UnifiedMessage } from "../core/types.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("twitch");
@@ -15,6 +15,7 @@ const VIEWER_INTERVAL_MS = 60_000;
 export class TwitchAdapter implements ChatAdapter {
   readonly platform = "twitch" as const;
   private handler?: (message: UnifiedMessage) => void;
+  private report?: AdapterStatusHandler;
   private listener?: EventSubWsListener;
   private api?: ApiClient;
   private generation = 0;
@@ -84,7 +85,33 @@ export class TwitchAdapter implements ChatAdapter {
     });
     this.api = new ApiClient({ authProvider: auth });
     this.listener = new EventSubWsListener({ apiClient: this.api });
-    for (const broadcasterId of this.config.broadcasterIds) {
+    // Twurple가 소켓을 재연결하고 구독을 다시 만든다. 모든 채널의 구독이 성공해야 준비된 상태다.
+    const channels = new Set(this.config.broadcasterIds);
+    const subscribed = new Set<string>();
+    let ready = false;
+    this.listener.onUserSocketReady(() => { ready = true; });
+    this.listener.onUserSocketDisconnect(() => {
+      if (!isCurrent()) return;
+      ready = false;
+      subscribed.clear();
+      this.report?.("reconnecting", "Twitch 채팅 연결이 끊겨 다시 연결하고 있습니다.");
+    });
+    this.listener.onSubscriptionCreateSuccess((subscription) => {
+      if (!isCurrent() || !ready) return;
+      subscribed.add(subscription.id);
+      if (subscribed.size === channels.size) this.report?.("connected");
+    });
+    this.listener.onSubscriptionCreateFailure((subscription) => {
+      if (!isCurrent() || !ready) return;
+      subscribed.delete(subscription.id);
+      this.report?.("error", "Twitch 채팅 구독에 실패했습니다. 계정 권한과 방송 채널을 확인한 뒤 재연결하세요.");
+    });
+    this.listener.onRevoke((subscription) => {
+      if (!isCurrent()) return;
+      subscribed.delete(subscription.id);
+      this.report?.("error", "Twitch 채팅 구독이 취소됐습니다. 계정 권한을 확인한 뒤 재연결하세요.");
+    });
+    for (const broadcasterId of channels) {
       this.listener.onChannelChatMessage(broadcasterId, this.config.botUserId, (event) => {
         if (!isCurrent() || event.chatterId === this.config.botUserId) return;
         this.handler?.({
@@ -108,10 +135,12 @@ export class TwitchAdapter implements ChatAdapter {
   }
   async send(channelId: string, text: string): Promise<void> {
     if (!this.api) throw new Error("Twitch가 연결되지 않았습니다.");
+    if (!this.config.broadcasterIds.includes(channelId)) throw new Error("등록되지 않은 Twitch 채널입니다.");
     // 봇 계정을 sender로 명시(asUser). 미지정 시 sender_id가 broadcaster로 기본 설정돼
     // 봇 계정 ≠ 방송 채널일 때 송신이 실패한다.
     const result = await this.api.asUser(this.config.botUserId, (ctx) => ctx.chat.sendChatMessage(channelId, text));
     if (!result.isSent) throw new Error(result.dropReasonMessage ?? "Twitch가 채팅 전송을 거부했습니다.");
   }
+  onStatus(handler: AdapterStatusHandler): void { this.report = handler; }
   onMessage(handler: (message: UnifiedMessage) => void): void { this.handler = handler; }
 }

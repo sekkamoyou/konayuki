@@ -733,3 +733,21 @@ test("resolveConfig keeps env YouTube polling tuning with DB credentials and gua
     process.env = prior;
   }
 });
+
+test("message events are immediate, status counts are batched, disposal cancels pending updates", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = new StateStore();
+  let messages = 0, changes = 0;
+  state.on("message", () => messages++);
+  state.on("change", () => changes++);
+  for (let i = 0; i < 50; i++) state.recordMessage(message);
+  assert.equal(messages, 50);
+  assert.equal(changes, 0);
+  t.mock.timers.tick(250);
+  assert.equal(changes, 1);
+  assert.equal(state.snapshot().platforms.twitch.receivedMessages, 50);
+  state.recordMessage(message);
+  state.dispose();
+  t.mock.timers.tick(250);
+  assert.equal(changes, 1);
+});

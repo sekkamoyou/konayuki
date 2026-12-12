@@ -1,9 +1,11 @@
 import { ChzzkClient, type ChzzkChat, type ChatEvent } from "chzzk";
 import type { ChzzkConfig } from "../config.js";
-import type { ChatAdapter, UnifiedMessage } from "../core/types.js";
+import type { AdapterStatusHandler, ChatAdapter, UnifiedMessage } from "../core/types.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("chzzk");
+const RETRY_MIN_MS = 2_000;
+const RETRY_MAX_MS = 60_000;
 
 export const CHZZK_INVALID_COOKIE_MESSAGE = "쿠키가 유효하지 않습니다. 봇 계정으로 네이버에 다시 로그인한 뒤 NID_AUT / NID_SES를 다시 복사하세요.";
 
@@ -71,7 +73,10 @@ async function closeChat(chat: ChzzkChat): Promise<void> {
  */
 export class ChzzkAdapter implements ChatAdapter {
   readonly platform = "chzzk" as const;
-  private canSend = false;
+  private writable = false;
+  private retryTimer?: NodeJS.Timeout;
+  private retryDelay = RETRY_MIN_MS;
+  private report?: AdapterStatusHandler;
   private generation = 0;
   private chat?: ChzzkChat;
   private handler?: (message: UnifiedMessage) => void;
@@ -84,11 +89,16 @@ export class ChzzkAdapter implements ChatAdapter {
     private readonly statusReporter: (message: string) => void = () => {},
   ) {}
 
+  get canSend(): boolean { return this.writable; }
+  onStatus(handler: AdapterStatusHandler): void { this.report = handler; }
+
   async connect(): Promise<void> {
+    clearTimeout(this.retryTimer);
     const generation = ++this.generation;
     const isCurrent = () => this.generation === generation;
     let userIdHash: string | undefined;
-    this.canSend = false;
+    let loginError: string | undefined;
+    this.writable = false;
     if (this.config.nidAuth && this.config.nidSession) {
       try {
         const verified = await verifyChzzkLogin(this.config.nidAuth, this.config.nidSession);
@@ -97,18 +107,24 @@ export class ChzzkAdapter implements ChatAdapter {
         log.info(`CHZZK 로그인 확인: ${verified.nickname}`);
       } catch (error) {
         if (!isCurrent()) return;
-        this.statusReporter(error instanceof Error ? error.message : CHZZK_INVALID_COOKIE_MESSAGE);
+        loginError = error instanceof Error ? error.message : CHZZK_INVALID_COOKIE_MESSAGE;
+        this.statusReporter(loginError);
       }
     }
-    this.canSend = Boolean(userIdHash);
-    const client = new ChzzkClient(this.canSend ? { nidAuth: this.config.nidAuth, nidSession: this.config.nidSession } : {});
+    const client = new ChzzkClient(userIdHash ? { nidAuth: this.config.nidAuth, nidSession: this.config.nidSession } : {});
     const chat = client.chat({ channelId: this.config.channelId });
     this.chat = chat;
 
-    chat.on("connect", () => {
+    const connected = () => {
       if (!isCurrent()) return;
+      this.retryDelay = RETRY_MIN_MS;
+      this.writable = Boolean(userIdHash);
+      if (loginError) this.report?.("error", loginError);
+      else this.report?.(this.writable ? "connected" : "readonly");
       log.info(`채팅 연결: ${this.config.channelId}${this.canSend ? " (봇 계정)" : " (읽기 전용 — 전송 불가)"}`);
-    });
+    };
+    chat.on("connect", connected);
+    chat.on("reconnect", connected);
 
     chat.on("chat", (event: ChatEvent) => {
       // 접속 직후 로드되는 과거 채팅은 무시 — 재시작 시 과거 명령어 재실행 방지.
@@ -127,17 +143,41 @@ export class ChzzkAdapter implements ChatAdapter {
       });
     });
 
-    chat.on("disconnect", (reason: string) => { if (isCurrent()) log.warn(`채팅 연결 끊김: ${reason}`); });
+    const retry = () => {
+      if (!isCurrent()) return;
+      // SDK의 소켓 오류와 종료 알림이 연이어 도착해도 한 번만 재시도한다.
+      this.generation += 1;
+      this.writable = false;
+      this.chat = undefined;
+      this.viewerReporter(undefined);
+      this.report?.("reconnecting", "CHZZK 채팅 연결이 끊겨 다시 연결하고 있습니다.");
+      void closeChat(chat).catch((error) => log.warn("소켓 종료 실패:", error));
+      this.retryTimer = setTimeout(() => {
+        this.report?.("reconnecting");
+        void this.connect().catch((error) => log.warn("채팅 재연결 실패:", error));
+      }, this.retryDelay);
+      this.retryDelay = Math.min(this.retryDelay * 2, RETRY_MAX_MS);
+    };
+    chat.on("disconnect", retry);
 
     const connect = chat.connect.bind(chat);
-    // SDK의 자동 재연결도 같은 connect를 호출한다.
+    // 방송 채팅방 ID가 바뀌면 SDK도 같은 connect를 호출한다.
+    let initial = true;
     chat.connect = async () => {
       if (!isCurrent()) return;
+      if (!initial) {
+        this.writable = false;
+        this.report?.("reconnecting");
+      }
       try { await connect(); }
-      catch (error) { if (isCurrent()) throw error; return; }
-      chatTransport(chat).ws?.on("error", () => {
-        if (isCurrent()) this.statusReporter("CHZZK 채팅 소켓 연결에 실패했습니다.");
-      });
+      catch (error) {
+        if (!isCurrent()) return;
+        retry();
+        if (initial) throw error;
+        return;
+      }
+      initial = false;
+      chatTransport(chat).ws?.on("error", retry);
       if (!isCurrent()) await closeChat(chat);
     };
     await chat.connect();
@@ -145,25 +185,27 @@ export class ChzzkAdapter implements ChatAdapter {
 
   async disconnect(): Promise<void> {
     this.generation += 1;
-    this.canSend = false;
+    clearTimeout(this.retryTimer);
+    this.retryDelay = RETRY_MIN_MS;
+    this.writable = false;
     const chat = this.chat;
     this.chat = undefined;
     if (chat) await closeChat(chat);
   }
 
-  async send(_channelId: string, text: string): Promise<void> {
+  async send(channelId: string, text: string): Promise<void> {
     const chat = this.chat;
     if (!chat) throw new Error("CHZZK 채팅이 연결되지 않았습니다.");
-    if (!this.canSend) {
-      const error = new Error(CHZZK_INVALID_COOKIE_MESSAGE);
-      this.statusReporter(error.message);
-      throw error;
-    }
+    if (channelId !== this.config.channelId) throw new Error("등록되지 않은 CHZZK 채널입니다.");
+    if (!this.canSend) throw new Error("CHZZK 채팅을 보낼 수 없는 상태입니다.");
     try {
       await chat.sendChat(text);
     } catch (error) {
       const message = `CHZZK 채팅 전송 실패: ${error instanceof Error ? error.message : String(error)}`;
-      if (this.chat === chat) this.statusReporter(message);
+      if (this.chat === chat) {
+        this.statusReporter(message);
+        this.report?.("error", message);
+      }
       throw error;
     }
   }

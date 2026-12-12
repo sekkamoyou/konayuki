@@ -1,11 +1,11 @@
 // 모놀리식 googleapis(약 200MB, 328개 API 포함) 대신 YouTube 전용 패키지(약 2MB)를 쓴다.
-import { setTimeout as delay } from "node:timers/promises";
+import timers from "node:timers/promises";
 import { auth as googleAuth, youtube as youtubeApi, type youtube_v3 } from "@googleapis/youtube";
 import type { YouTubeConfig } from "../config.js";
 import { TokenStore } from "../core/tokenStore.js";
 import { AUTH_EXPIRED_MESSAGE } from "../core/youtubeAuth.js";
-import type { YouTubeCallKind, YouTubeStreamStatus } from "../core/state.js";
-import type { ChatAdapter, UnifiedMessage } from "../core/types.js";
+import { pacificQuotaDay, type YouTubeCallKind, type YouTubeStreamStatus } from "../core/state.js";
+import type { AdapterStatusHandler, ChatAdapter, UnifiedMessage } from "../core/types.js";
 import { createLogger } from "../utils/logger.js";
 
 const log = createLogger("youtube");
@@ -29,7 +29,7 @@ const DISCOVER_INTERVAL_MS = 60_000;
  */
 const DEFAULT_POLL_FLOOR_MS = 20_000;
 const POLL_FALLBACK_MS = 20_000;
-const ERROR_BACKOFF_MS = 10_000;
+const MAX_BACKOFF_MS = 300_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 /** 채팅이 닫혔음을 뜻하는 API 오류 사유 — 해당 방송 폴링을 종료한다. */
 const CLOSED_REASONS = ["liveChatEnded", "liveChatDisabled", "liveChatNotFound"];
@@ -41,6 +41,7 @@ interface ChatSession {
   pageToken?: string;
   abort: AbortController;
   pendingSends: Set<Promise<void>>;
+  retrying?: boolean;
 }
 
 /** 탐색으로 확인된 진행 중인 방송 정보. */
@@ -60,12 +61,17 @@ interface DiscoveredStream {
  *   쿼터를 쓰지 않는다(확인 비용만 발생).
  * - 다중 스트림: 동시 방송은 각각 별도의 liveChatId 를 가지므로 채팅방마다 독립적으로 폴링하고,
  *   답장은 메시지가 들어온 그 채팅방으로 되돌려 보낸다(UnifiedMessage.channelId = liveChatId).
- * - 대상 선택: 방송이 1개면 자동으로 대상이 된다. 여러 개면 대시보드에서 원하는 방송만 골라
- *   활성화할 수 있다(기본값은 전체 활성 — 새 방송이 조용히 무시되지 않게).
+ * - 대상 선택: 새 방송은 기본으로 수신한다. 사용자가 제외한 방송은 하나만 남아도 선택을 유지한다.
  */
 export class YouTubeAdapter implements ChatAdapter {
   readonly platform = "youtube" as const;
   private handler?: (message: UnifiedMessage) => void;
+  private statusHandler?: AdapterStatusHandler;
+  private blocked = false;
+  private discoveryRetrying = false;
+  private previousStatus?: Parameters<AdapterStatusHandler>[0];
+  private nextViewerCheck = 0;
+  private viewerFailures = 0;
   private api?: youtube_v3.Youtube;
   private enabled: boolean;
   private viewersEnabled: boolean;
@@ -77,7 +83,7 @@ export class YouTubeAdapter implements ChatAdapter {
   private readonly sessions = new Map<string, ChatSession>();
   /** 현재 진행 중으로 확인된 방송들. key: liveChatId */
   private readonly discovered = new Map<string, DiscoveredStream>();
-  /** 사용자가 대상에서 제외한 채팅방. 포함 목록이 아닌 제외 목록이라 새 방송은 기본 활성이다. */
+  /** 사용자가 제외했거나 API가 닫힘 또는 접근 불가로 확인한 채팅방. */
   private readonly excluded = new Set<string>();
   /** 봇이 직접 전송한 메시지 ID 목록(자기 메시지 필터링용, 방송자 본인 채팅은 유지). */
   private readonly sentMessageIds = new Set<string>();
@@ -104,6 +110,7 @@ export class YouTubeAdapter implements ChatAdapter {
   setViewerCountEnabled(enabled: boolean): void {
     if (enabled === this.viewersEnabled) return;
     this.viewersEnabled = enabled;
+    this.nextViewerCheck = this.viewerFailures = 0;
     if (!enabled) this.viewerReporter(undefined);
   }
 
@@ -129,11 +136,12 @@ export class YouTubeAdapter implements ChatAdapter {
     const generation = ++this.generation;
     const isCurrent = () => this.generation === generation;
     this.stopped = false;
+    this.nextViewerCheck = this.viewerFailures = 0;
     const oauth = new googleAuth.OAuth2(this.config.clientId, this.config.clientSecret, this.config.redirectUri);
     const saved = await this.tokenStore.load();
     if (!isCurrent()) return;
     if (!saved) {
-      const message = "YouTube OAuth 토큰이 없습니다. 대시보드의 계정 연결 패널에서 연결하세요.";
+      const message = "YouTube OAuth 토큰이 없습니다. 대시보드 상단의 YouTube를 눌러 계정을 연결하세요.";
       this.statusReporter(message);
       throw new Error(message);
     }
@@ -160,13 +168,17 @@ export class YouTubeAdapter implements ChatAdapter {
     this.api = youtubeApi({ version: "v3", auth: oauth });
 
     if (this.enabled) this.startDiscovery();
-    else log.warn("수신이 비활성화됨(YOUTUBE_POLLING_ENABLED=false 또는 대시보드 설정)");
+    else {
+      log.warn("수신이 비활성화됨(YOUTUBE_POLLING_ENABLED=false 또는 대시보드 설정)");
+      this.statusHandler?.("connected");
+    }
   }
 
   async disconnect(): Promise<void> {
     this.generation += 1;
     this.stopped = true;
     this.api = undefined;
+    this.previousStatus = undefined;
     this.stopDiscovery();
     this.stopAllSessions();
     this.viewerReporter(undefined);
@@ -183,6 +195,8 @@ export class YouTubeAdapter implements ChatAdapter {
       this.excluded.clear();
       this.stopAllSessions();
       this.viewerReporter(undefined);
+      if (this.api && !this.stopped) this.statusHandler?.("connected");
+      this.previousStatus = undefined;
       return;
     }
     log.info("수신 재개(대시보드 설정)");
@@ -194,7 +208,7 @@ export class YouTubeAdapter implements ChatAdapter {
     const api = this.api;
     if (!api) throw new Error("YouTube가 연결되지 않았습니다.");
     const session = this.sessions.get(channelId);
-    if (!session) {
+    if (!session || session.retrying) {
       throw new Error(`YouTube 라이브 채팅(${channelId})이 활성 상태가 아닙니다.`);
     }
     const sending = api.liveChatMessages.insert({
@@ -208,6 +222,11 @@ export class YouTubeAdapter implements ChatAdapter {
     });
     session.pendingSends.add(sending);
     try { await sending; }
+    catch (error) {
+      // 전송은 성공 여부를 알 수 없어 자동 재시도하지 않는다.
+      if (!session.abort.signal.aborted) this.handleAccountFailure(apiFailure(error).kind);
+      throw error;
+    }
     finally { session.pendingSends.delete(sending); }
   }
 
@@ -223,32 +242,77 @@ export class YouTubeAdapter implements ChatAdapter {
     this.handler = handler;
   }
 
+  onStatus(handler: AdapterStatusHandler): void {
+    this.statusHandler = handler;
+  }
+
+  /** 한 방송의 일시적 장애로 다른 정상 방송의 발송을 막지 않는다. */
+  private updateStatus(): void {
+    if (this.blocked || this.stopped || !this.enabled) return;
+    const waiting = this.sessions.size > 0 && [...this.sessions.values()].every((session) => session.retrying);
+    const status = waiting || (this.discoveryRetrying && !this.sessions.size) ? "reconnecting" : "connected";
+    if (this.previousStatus === status) return;
+    this.previousStatus = status;
+    this.statusHandler?.(status);
+  }
+
+  private handleAccountFailure(kind: FailureKind): boolean {
+    if (kind === "auth") this.suspend(AUTH_EXPIRED_MESSAGE);
+    else if (kind === "quota") this.suspend("YouTube 일일 쿼터를 소진했습니다. 태평양시 자정 이후 수신을 재개합니다.", true);
+    else return false;
+    return true;
+  }
+
+  private suspend(message: string, waitForQuota = false): void {
+    this.blocked = true;
+    this.previousStatus = "error";
+    this.stopDiscovery();
+    this.stopAllSessions();
+    this.viewerReporter(undefined);
+    log.error(message);
+    this.statusReporter(message);
+    this.statusHandler?.("error", message);
+    if (waitForQuota) {
+      // API 호출 없이 태평양 날짜만 확인한다. 일광 절약 시간에도 같은 기준이다.
+      const day = pacificQuotaDay();
+      const check = () => {
+        if (day !== pacificQuotaDay()) this.startDiscovery();
+        else this.discoverTimer = setTimeout(check, DISCOVER_INTERVAL_MS);
+      };
+      check();
+    }
+  }
+
   /* ── 방송 자동 탐색 ─────────────────────────────── */
 
   private startDiscovery(): void {
     if (this.discovery) return;
+    if (this.blocked) {
+      this.previousStatus = "reconnecting";
+      this.statusHandler?.("reconnecting");
+    }
     const discovery = new AbortController();
     this.discovery = discovery;
+    let failures = 0;
     const tick = async () => {
+      let next = DISCOVER_INTERVAL_MS;
       try {
         await this.discover(discovery.signal);
+        failures = 0;
       } catch (error) {
         if (discovery.signal.aborted) return;
-        if (this.reportIfAuthExpired(error)) {
-          this.stopDiscovery();
+        const { kind, message } = apiFailure(error);
+        if (this.handleAccountFailure(kind)) return;
+        if (kind !== "retry") {
+          this.suspend(`YouTube 방송 탐색 요청이 거부되어 중단했습니다: ${message}`);
           return;
         }
-        const message = errorMessage(error);
-        if (isBadRequest(error)) {
-          const reason = `YouTube 방송 탐색 요청이 거부되어 중단했습니다: ${message}`;
-          log.error(reason);
-          this.statusReporter(reason);
-          this.stopDiscovery();
-          return;
-        }
+        this.discoveryRetrying = true;
+        this.updateStatus();
+        next = backoff(failures++, DISCOVER_INTERVAL_MS);
         log.error(`방송 탐색 오류: ${message}`);
       }
-      if (!discovery.signal.aborted) this.discoverTimer = setTimeout(() => void tick(), DISCOVER_INTERVAL_MS);
+      if (!discovery.signal.aborted) this.discoverTimer = setTimeout(() => void tick(), next);
     };
     void tick();
   }
@@ -269,6 +333,8 @@ export class YouTubeAdapter implements ChatAdapter {
       maxResults: 50,
     }, { signal });
     if (signal?.aborted || api !== this.api || !this.enabled || this.stopped) return;
+    this.blocked = false;
+    this.discoveryRetrying = false;
     this.quotaReporter("discover");
 
     const active = new Map<string, DiscoveredStream>();
@@ -305,9 +371,18 @@ export class YouTubeAdapter implements ChatAdapter {
 
     this.publishStreams();
     if (this.viewersEnabled) {
-      await this.pollViewers([...active.values()].map((stream) => stream.broadcastId), signal).catch((error) => {
-        if (!signal?.aborted) log.error("시청자 수 조회 실패:", error);
-      });
+      if (this.nextViewerCheck > Date.now()) return;
+      try {
+        await this.pollViewers([...active.values()].map((stream) => stream.broadcastId), signal);
+        if (!signal?.aborted) this.viewerFailures = 0;
+      } catch (error) {
+        if (signal?.aborted || api !== this.api || !this.viewersEnabled) return;
+        const { kind, message } = apiFailure(error);
+        if (this.handleAccountFailure(kind)) return;
+        this.viewerReporter(undefined);
+        this.nextViewerCheck = kind === "retry" ? Date.now() + backoff(this.viewerFailures++, DISCOVER_INTERVAL_MS) : Infinity;
+        log.error("시청자 수 조회 실패:", message);
+      }
     } else {
       this.viewerReporter(undefined);
     }
@@ -316,7 +391,7 @@ export class YouTubeAdapter implements ChatAdapter {
   /** 선택 상태에 맞춰 해당 방송의 폴링을 시작하거나 멈춘다. */
   private reconcile(liveChatId: string): void {
     const stream = this.discovered.get(liveChatId);
-    const shouldPoll = Boolean(stream) && !this.excluded.has(liveChatId) && this.enabled && !this.stopped;
+    const shouldPoll = Boolean(stream) && !this.excluded.has(liveChatId) && this.enabled && !this.stopped && !this.blocked;
     const session = this.sessions.get(liveChatId);
     if (shouldPoll && !session) {
       const next: ChatSession = { liveChatId, title: stream!.title, abort: new AbortController(), pendingSends: new Set() };
@@ -339,11 +414,12 @@ export class YouTubeAdapter implements ChatAdapter {
   }
 
   private publishStreams(): void {
+    this.updateStatus();
     this.streamReporter(
       [...this.discovered.values()].map((stream) => ({
         ...stream,
         enabled: !this.excluded.has(stream.liveChatId),
-        polling: this.sessions.has(stream.liveChatId),
+        polling: this.sessions.has(stream.liveChatId) && !this.sessions.get(stream.liveChatId)?.retrying,
       })),
     );
   }
@@ -353,6 +429,7 @@ export class YouTubeAdapter implements ChatAdapter {
   private async poll(session: ChatSession): Promise<void> {
     const { signal } = session.abort;
     const api = this.api;
+    let failures = 0;
     while (!signal.aborted && api) {
       try {
         const response = await api.liveChatMessages.list({
@@ -363,6 +440,11 @@ export class YouTubeAdapter implements ChatAdapter {
           maxResults: 2000,
         }, { signal });
         if (signal.aborted) break;
+        failures = 0;
+        if (session.retrying) {
+          session.retrying = false;
+          this.publishStreams();
+        }
         this.quotaReporter("list");
 
         // 최초 응답은 과거 메시지라 명령어를 재실행하지 않는다.
@@ -377,22 +459,28 @@ export class YouTubeAdapter implements ChatAdapter {
 
         // offlineAt 이 붙으면 방송이 내려간 것 — 남은 메시지를 처리한 뒤 종료한다.
         if (response.data.offlineAt) {
+          this.excluded.add(session.liveChatId);
           log.info(`방송 오프라인: ${session.title}`);
           break;
         }
         const serverInterval = response.data.pollingIntervalMillis ?? POLL_FALLBACK_MS;
         const interval = Number.isFinite(serverInterval) ? serverInterval : POLL_FALLBACK_MS;
-        await delay(Math.min(MAX_TIMER_DELAY_MS, Math.max(this.pollFloorMs, interval)), undefined, { signal });
+        await timers.setTimeout(Math.min(MAX_TIMER_DELAY_MS, Math.max(this.pollFloorMs, interval)), undefined, { signal });
       } catch (error) {
         if (signal.aborted) break;
-        if (isChatClosed(error)) {
-          log.info(`채팅 종료: ${session.title}`);
+        const { kind, message } = apiFailure(error);
+        if (this.handleAccountFailure(kind)) break;
+        if (kind !== "retry") {
+          // 탐색 응답에서 방송이 사라질 때까지 같은 방을 매분 다시 열지 않는다.
+          this.excluded.add(session.liveChatId);
+          log.warn(`채팅 수신 중단(${session.title}): ${message}`);
           break;
         }
-        // 토큰이 죽었으면 재시도해도 계속 실패한다. 원인을 알려주고 멈춘다.
-        if (this.reportIfAuthExpired(error)) break;
-        log.error(`폴링 오류(${session.title}):`, error);
-        await delay(ERROR_BACKOFF_MS, undefined, { signal }).catch(() => { /* 취소됨 */ });
+        session.retrying = true;
+        this.publishStreams();
+        log.error(`폴링 오류(${session.title}):`, message);
+        const wait = backoff(failures++, Math.max(this.pollFloorMs, 10_000));
+        await timers.setTimeout(wait, undefined, { signal }).catch(() => { /* 취소됨 */ });
       }
     }
     this.endSession(session);
@@ -413,16 +501,6 @@ export class YouTubeAdapter implements ChatAdapter {
     });
   }
 
-  /** invalid_grant(토큰 만료·폐기)를 감지해 원인과 해결법을 대시보드에 올린다. */
-  private reportIfAuthExpired(error: unknown): boolean {
-    const candidate = error as { message?: string; response?: { data?: { error?: string } } };
-    const text = `${candidate?.response?.data?.error ?? ""} ${candidate?.message ?? String(error)}`;
-    if (!text.includes("invalid_grant")) return false;
-    log.error(AUTH_EXPIRED_MESSAGE);
-    this.statusReporter(AUTH_EXPIRED_MESSAGE);
-    return true;
-  }
-
   private endSession(session: ChatSession, publish = true): void {
     session.abort.abort();
     if (this.sessions.get(session.liveChatId) === session) {
@@ -438,25 +516,32 @@ export class YouTubeAdapter implements ChatAdapter {
   }
 }
 
-/** 채팅이 닫혔는지 판별. googleapis 오류는 구조가 일정하지 않아 사유와 메시지를 모두 확인한다. */
-function isChatClosed(error: unknown): boolean {
-  const candidate = error as { errors?: Array<{ reason?: string }>; message?: string };
-  const reason = candidate?.errors?.[0]?.reason;
-  if (reason && CLOSED_REASONS.includes(reason)) return true;
-  const message = String(candidate?.message ?? error);
-  return CLOSED_REASONS.some((value) => message.includes(value));
+function backoff(failures: number, floor: number): number {
+  const capped = Math.min(MAX_BACKOFF_MS, floor * 2 ** failures);
+  return Math.min(MAX_TIMER_DELAY_MS, Math.max(floor, capped));
 }
 
+type FailureKind = "auth" | "quota" | "fatal" | "retry";
 
-function isBadRequest(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  if ("code" in error && error.code === 400) return true;
-  if (!("response" in error) || !error.response || typeof error.response !== "object") return false;
-  return "status" in error.response && error.response.status === 400;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  return String(error);
+/** googleapis는 같은 403을 채팅 종료, 일일 한도, 일시적 호출 제한에 모두 쓴다. */
+function apiFailure(error: unknown): { kind: FailureKind; message: string } {
+  type Reasons = Array<{ reason?: string }>;
+  const candidate = error as {
+    code?: number;
+    message?: string;
+    errors?: Reasons;
+    response?: { status?: number; data?: { error?: string | { code?: number; errors?: Reasons; message?: string } } };
+  };
+  const payload = candidate?.response?.data?.error;
+  const detail = typeof payload === "string" ? undefined : payload;
+  const status = Number(candidate?.response?.status ?? detail?.code ?? candidate?.code);
+  const reasons = [candidate?.errors, detail?.errors].flatMap((items) => Array.isArray(items) ? items.map((item) => item?.reason) : []);
+  const description = typeof payload === "string" ? payload : detail?.message;
+  const message = String(candidate?.message ?? description ?? reasons[0] ?? error);
+  const text = [message, description, ...reasons].join(" ");
+  if (status === 401 || /invalid_grant|invalid_token/.test(text)) return { kind: "auth", message };
+  if (/quotaExceeded|dailyLimitExceeded/i.test(text)) return { kind: "quota", message };
+  if (CLOSED_REASONS.some((reason) => text.includes(reason))) return { kind: "fatal", message };
+  if (status === 429 || status === 408 || /rateLimitExceeded/i.test(text)) return { kind: "retry", message };
+  return { kind: status >= 400 && status < 500 ? "fatal" : "retry", message };
 }

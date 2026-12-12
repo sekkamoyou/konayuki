@@ -1,6 +1,7 @@
 import type { ChatAdapter, Command, Platform, UnifiedMessage } from "./types.js";
 import { CommandRouter } from "./commandRouter.js";
 import { StateStore } from "./state.js";
+import { SendQueue } from "./sendQueue.js";
 import type { CommandStore } from "./commandStore.js";
 import { createLogger } from "../utils/logger.js";
 
@@ -18,10 +19,10 @@ interface InstalledAdapter {
 export class Bot {
   private readonly adapters = new Map<Platform, InstalledAdapter>();
   private readonly router: CommandRouter;
-  readonly state = new StateStore();
+  private readonly queue = new SendQueue();
   private isActive = true;
 
-  constructor(prefix: string, private readonly store?: CommandStore) {
+  constructor(prefix: string, private readonly store?: CommandStore, readonly state = new StateStore()) {
     this.router = new CommandRouter(prefix);
     if (store) {
       const settings = store.getSettings(prefix);
@@ -63,8 +64,29 @@ export class Bot {
     if (!this.isCurrent(entry, generation)) return;
     this.state.recordMessage(message);
     log.debug(`[${message.platform}] ${message.author}: ${message.text}`);
+    if (entry.adapter.canSend === false) return;
     await this.router.handle(message, async (text) => {
-      if (this.isCurrent(entry, generation)) await entry.adapter.send(message.channelId, text);
+      if (!this.isCurrent(entry, generation)) return;
+      await this.queue.send(entry.adapter.platform, async () => {
+        if (this.isCurrent(entry, generation) && entry.adapter.canSend !== false) await entry.adapter.send(message.channelId, text);
+      });
+    });
+  }
+
+  async sendAnnouncement(platform: Platform, channelId: string, text: string, stillScheduled = () => true): Promise<void> {
+    const entry = this.adapters.get(platform);
+    if (!entry) throw new Error(`${platform} 연결이 없습니다.`);
+    const generation = entry.generation;
+    const check = () => {
+      if (!this.isCurrent(entry, generation) || entry.adapter.canSend === false || this.state.snapshot().platforms[platform].state !== "connected") {
+        throw new Error(`${platform} 채팅을 보낼 수 없는 상태입니다.`);
+      }
+    };
+    check();
+    await this.queue.send(platform, async () => {
+      check();
+      if (!stillScheduled()) return;
+      await entry.adapter.send(channelId, text);
     });
   }
 
@@ -86,8 +108,13 @@ export class Bot {
     const { adapter } = entry;
     this.state.setPlatform(adapter.platform, "reconnecting");
     try {
+      adapter.onStatus?.((state, message) => {
+        if (!this.isCurrent(entry, generation)) return;
+        if (state !== "connected") this.queue.clear(adapter.platform);
+        this.state.setPlatform(adapter.platform, state, message);
+      });
       await adapter.connect();
-      if (this.isCurrent(entry, generation) && this.state.snapshot().platforms[adapter.platform].state !== "error") {
+      if (!adapter.onStatus && this.isCurrent(entry, generation) && this.state.snapshot().platforms[adapter.platform].state !== "error") {
         this.state.setPlatform(adapter.platform, "connected");
         log.info(`${adapter.platform} 연결됨`);
       }
@@ -102,6 +129,7 @@ export class Bot {
 
   private disconnectAdapter(entry: InstalledAdapter): Promise<void> {
     entry.generation += 1;
+    this.queue.clear(entry.adapter.platform);
     entry.connection = undefined;
     return entry.disconnection ??= (async () => {
       try { await entry.adapter.disconnect(); }

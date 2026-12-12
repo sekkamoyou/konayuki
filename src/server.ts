@@ -180,9 +180,10 @@ export function startDashboard(config: DashboardConfig, bot: Bot, store: Command
       await new TokenStore("./.tokens/twitch.json").save({ accessToken: token.access_token, refreshToken: token.refresh_token, expiresAt: Date.now() + token.expires_in * 1000, scope: token.scope }, isCurrent);
       if (!isCurrent()) { cancelled(); return; }
       hooks.credentials.set({ "twitch.botUserId": user.id, "twitch.botLogin": user.login });
-      await hooks.reconnectPlatform("twitch");
+      const connection = await hooks.reconnectPlatform("twitch");
       if (!isCurrent()) { cancelled(); return; }
-      response.type("text/plain; charset=utf-8").send("연결됨. 이 창을 닫으세요.");
+      if (!connection.ok) throw new Error(connection.error ?? "Twitch 연결 실패");
+      response.type("text/plain; charset=utf-8").send("Twitch 인증 완료. 대시보드에서 채팅 연결 상태를 확인하세요.");
     } catch (error) {
       if (!isCurrent()) { cancelled(); return; }
       response.status(500).type("text/plain; charset=utf-8").send(error instanceof Error ? error.message : "Twitch 연결 실패");
@@ -224,7 +225,7 @@ export function startDashboard(config: DashboardConfig, bot: Bot, store: Command
   });
   app.get("/api/events", (_request, response) => {
     response.set({ "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" }).flushHeaders();
-    const publishState = () => response.write(`event: status\ndata: ${JSON.stringify({ ...bot.state.snapshot(), active: bot.active })}\n\n`);
+    const publishState = (snapshot = bot.state.snapshot()) => response.write(`event: status\ndata: ${JSON.stringify({ ...snapshot, active: bot.active })}\n\n`);
     const publishMessage = (message: UnifiedMessage) => response.write(`event: message\ndata: ${JSON.stringify(toPublicMessage(message))}\n\n`);
     publishState(); bot.state.on("change", publishState); bot.state.on("message", publishMessage);
     const unsubscribe = () => {
