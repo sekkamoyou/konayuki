@@ -40,7 +40,7 @@ cat > "$PLIST" <<PLIST_EOF
   <key>ProgramArguments</key>
   <array>
     <string>$NODE</string>
-    <string>$PROJECT/dist/index.js</string>
+    <string>$PROJECT/scripts/run-bot.mjs</string>
   </array>
   <!-- dotenv 가 .env 를 cwd 에서 읽으므로 반드시 프로젝트 디렉터리 -->
   <key>WorkingDirectory</key><string>$PROJECT</string>
@@ -48,8 +48,6 @@ cat > "$PLIST" <<PLIST_EOF
   <key>KeepAlive</key><true/>
   <!-- 설정 오류로 즉시 죽을 때 재시작 폭주를 막는다 -->
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>StandardOutPath</key><string>$PROJECT/logs/konayuki.log</string>
-  <key>StandardErrorPath</key><string>$PROJECT/logs/konayuki.err.log</string>
 </dict>
 </plist>
 PLIST_EOF

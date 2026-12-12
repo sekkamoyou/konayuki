@@ -62,6 +62,7 @@ cpSync(join(PROJECT, "package.json"), join(STAGE, "package.json"));
 cpSync(join(PROJECT, "LICENSE"), join(STAGE, "LICENSE"));
 cpSync(join(PROJECT, "THIRD_PARTY_NOTICES.md"), join(STAGE, "THIRD_PARTY_NOTICES.md"));
 cpSync(join(PROJECT, ".env.example"), join(STAGE, ".env.example"));
+cpSync(join(PROJECT, "scripts", "run-bot.mjs"), join(STAGE, "scripts", "run-bot.mjs"));
 cpSync(join(PROJECT, "scripts", "run-bot.ps1"), join(STAGE, "scripts", "run-bot.ps1"));
 cpSync(join(PROJECT, "scripts", "install-service.ps1"), join(STAGE, "scripts", "install-service.ps1"));
 cpSync(join(PROJECT, "assets"), join(STAGE, "assets"), { recursive: true });
@@ -130,11 +131,8 @@ writeFileSync(
 writeFileSync(
   join(STAGE, "konayuki.vbs"),
   [
-    // 파일 조작은 VBS 가 직접 한다. cmd 에 넘기는 명령은 리다이렉션 하나뿐인
-    // 단순한 형태로 유지한다 — & 로 이은 다중 문장이나 괄호 if/else 를 넘기면
-    // cmd 파싱이 실패하고, 창이 숨겨져 있어 그 오류를 볼 방법이 없다.
     'Option Explicit',
-    'Dim shell, fso, root, logDir, logFile, prevFile, exe, stamp, ts',
+    'Dim shell, fso, root, exe',
     'Set shell = CreateObject("WScript.Shell")',
     'Set fso = CreateObject("Scripting.FileSystemObject")',
     'root = fso.GetParentFolderName(WScript.ScriptFullName)',
@@ -143,31 +141,12 @@ writeFileSync(
     '  MsgBox "Copy .env.example to .env and set DASHBOARD_TOKEN before starting.", 16, "konayuki"',
     '  WScript.Quit 1',
     'End If',
-    'logDir = fso.BuildPath(root, "logs")',
-    'If Not fso.FolderExists(logDir) Then fso.CreateFolder logDir',
-    'logFile = fso.BuildPath(logDir, "konayuki.log")',
-    'prevFile = fso.BuildPath(logDir, "konayuki.prev.log")',
-    'If fso.FileExists(logFile) Then',
-    '  If fso.FileExists(prevFile) Then fso.DeleteFile prevFile, True',
-    '  fso.MoveFile logFile, prevFile',
-    'End If',
-    // 런처가 여기까지 왔다는 표시를 남긴다. 이후 봇이 뜨지 않으면 로그에
-    // 이 줄만 남으므로 런처와 봇 중 어디서 막혔는지 구분된다.
-    // 봇의 UTF-8 출력과 인코딩이 섞이지 않도록 ASCII 로만 적고, cmd 가 같은
-    // 파일에 append 하기 전에 반드시 스트림을 닫는다(닫지 않으면 공유 위반).
-    // Now 는 로케일에 따라 "오전/오후" 같은 한글을 포함해 ASCII 파일에서 깨진다.
-    // 숫자로 직접 조립한다.
-    'ts = Year(Now) & "-" & Right("0" & Month(Now), 2) & "-" & Right("0" & Day(Now), 2) & " " _',
-    '  & Right("0" & Hour(Now), 2) & ":" & Right("0" & Minute(Now), 2) & ":" & Right("0" & Second(Now), 2)',
-    'Set stamp = fso.CreateTextFile(logFile, True)',
-    'stamp.WriteLine "[launcher] " & ts & " konayuki start"',
-    'stamp.Close',
     'If fso.FileExists(fso.BuildPath(root, "node.exe")) Then',
-    '  exe = "node.exe"',
+    '  exe = ".\\node.exe"',
     'Else',
     '  exe = "node"',
     'End If',
-    'shell.Run "cmd /d /c " & exe & " dist\\index.js >> logs\\konayuki.log 2>&1", 0, False',
+    'shell.Run exe & " scripts\\run-bot.mjs", 0, False',
     "",
   ].join("\r\n"),
 );
@@ -181,7 +160,7 @@ writeFileSync(
     "2. konayuki.vbs를 실행한다. 콘솔에서 실행하려면 start.bat을 사용한다.",
     "3. 브라우저에서 http://localhost:3117 접속 → DASHBOARD_TOKEN 입력.",
     "   Chrome/Edge 주소창의 설치 아이콘을 누르면 앱처럼 쓸 수 있다.",
-    '4. 플랫폼 계정 연결은 대시보드의 "계정 연결" 패널에서 한다.',
+    '4. 대시보드 상단의 플랫폼 현황을 눌러 계정 설정을 연다.',
     '   각 카드의 "설정 방법"에서 계정별 준비 절차를 확인할 수 있다.',
     "",
     "CHZZK는 네이버 로그인 쿠키를 사용하는 비공식 연동으로 계정 보호조치 위험이 있다.",
@@ -189,7 +168,7 @@ writeFileSync(
     "이 프로젝트는 Twitch, NAVER/CHZZK, Google/YouTube와 무관한 독립 도구다.",
     "",
     "로그인 시 자동 시작은 install-service.bat으로 등록하고 -Uninstall 인자로 제거한다.",
-    "콘솔 없이 실행할 때의 로그는 logs\\konayuki.log에 기록된다.",
+    "콘솔 없이 실행하면 logs\\konayuki.log에 기록하며 5 MiB마다 이전 로그 3개까지 보관한다.",
     withRuntime ? "Node.js 설치는 필요 없다(node.exe 동봉)." : "Node.js 22.12+ (권장 24) 를 먼저 설치해야 한다.",
     "라이선스 고지는 LICENSE, THIRD_PARTY_NOTICES.md 및 THIRD_PARTY_LICENSES 폴더에 있습니다.",
     "",

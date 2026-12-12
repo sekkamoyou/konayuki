@@ -49,7 +49,7 @@ jobs:
           }
           $requiredFiles = @(
             ".env.example", "node.exe", "package.json", "LICENSE", "README.txt", "THIRD_PARTY_NOTICES.md",
-            "start.bat", "konayuki.vbs", "install-service.bat", "scripts\run-bot.ps1", "scripts\install-service.ps1",
+            "start.bat", "konayuki.vbs", "install-service.bat", "scripts\run-bot.ps1", "scripts\run-bot.mjs", "scripts\install-service.ps1",
             "dist\index.js", "web\dist\index.html", "node_modules\better-sqlite3\prebuilds\win32-x64.node",
             "THIRD_PARTY_LICENSES\NODE-LICENSE.txt", "THIRD_PARTY_LICENSES\NEYUKI-LICENSE.txt",
             "THIRD_PARTY_LICENSES\PRETENDARD-JP-OFL-1.1.txt", "THIRD_PARTY_LICENSES\WEB-BUNDLE-LICENSES.md",
@@ -68,6 +68,7 @@ jobs:
           $fixture = Join-Path $verify "wrapper fixture"
           New-Item -ItemType Directory -Path "$fixture\scripts", "$fixture\dist" | Out-Null
           Copy-Item "$root\scripts\run-bot.ps1" "$fixture\scripts\run-bot.ps1"
+          Copy-Item "$root\scripts\run-bot.mjs" "$fixture\scripts\run-bot.mjs"
           Set-Content "$fixture\dist\index.js" "console.error('stderr-smoke'); console.log('stdout-smoke'); process.exitCode = 23;"
           $wrapper = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File scripts\run-bot.ps1' -WorkingDirectory $fixture -PassThru -Wait
           $log = Get-Content "$fixture\logs\konayuki.log" -Raw

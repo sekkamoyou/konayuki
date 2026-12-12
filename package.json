@@ -4,6 +4,9 @@
   "private": true,
   "description": "Chzzk / Twitch / YouTube 통합 채팅 명령어 봇",
   "type": "module",
+  "allowScripts": {
+    "better-sqlite3": false
+  },
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
