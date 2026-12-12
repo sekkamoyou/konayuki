@@ -36,6 +36,7 @@ async function main(): Promise<void> {
     })
     : undefined;
   if (!dashboard) log.warn("DASHBOARD_TOKEN이 없어 대시보드를 시작하지 않음");
+  const stopSchedules = store.schedules.start(bot);
   let stopTray: (() => void) | undefined;
   let shuttingDown = false;
   const shutdown = async () => {
@@ -43,6 +44,7 @@ async function main(): Promise<void> {
     shuttingDown = true;
     log.info("종료 중...");
     stopTray?.();
+    stopSchedules();
     const results = await Promise.allSettled([dashboard?.close(), bot.stop()]);
     bot.state.dispose();
     store.close();

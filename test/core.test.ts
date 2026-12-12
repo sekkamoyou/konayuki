@@ -734,6 +734,107 @@ test("resolveConfig keeps env YouTube polling tuning with DB credentials and gua
   }
 });
 
+test("preview is isolated, backup restore is atomic and schedules use configured channels only", async (t) => {
+  const { directory, own } = await databaseFixture(t);
+  const path = join(directory, "bot.db");
+  const store = own(new CommandStore(path));
+  const credentials = own(new CredentialStore(path));
+  credentials.set({ "chzzk.nidAuth": "PRIVATE_COOKIE" });
+  const bot = new Bot("!", store);
+  for (const cmd of builtinCommands) bot.registerCommand(cmd);
+  let receive!: (msg: UnifiedMessage) => void;
+  const sent: string[] = [];
+  bot.addAdapter({
+    platform: "chzzk", connect: async () => {}, disconnect: async () => {},
+    send: async (_id, text) => { sent.push(text); }, onMessage: (handler) => { receive = handler; },
+  });
+  await bot.start();
+  const port = await freePort();
+  const dashboard = await startDashboard({ port, token: "test-token" }, bot, store, {
+    credentials, getConfig: () => ({ prefix: "!", chzzk: { channelId: "channel" } }),
+    detachPlatform: async () => {}, reconnectPlatform: async () => ({ ok: true }),
+  });
+  const api = (path: string, body?: unknown, method = body ? "POST" : "GET") =>
+    fetch(`http://127.0.0.1:${port}/api/${path}`, {
+      method, headers: { Authorization: "Bearer test-token", "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  try {
+    const cmd = { trigger: "notice", aliases: ["info"], response: "{author} {args}", cooldownSec: 100 };
+    assert.equal((await api("commands", cmd)).status, 201);
+    for (const name of ["INFO", "hi", "ping"]) assert.equal((await api("commands", { ...cmd, trigger: name, aliases: [] })).status, 409);
+    assert.equal((await api("commands/1", { ...cmd, aliases: ["hello"] }, "PUT")).status, 409);
+    const input = { ...message, platform: "chzzk" as const, text: "!info $&" };
+    assert.deepEqual(await (await api("preview", input)).json(), { handled: true, replies: ["Alice $&"] });
+    assert.deepEqual(sent, []);
+    assert.equal(bot.state.snapshot().platforms.chzzk.receivedMessages, 0);
+    receive(input);
+    assert.deepEqual(sent, ["Alice $&"]);
+
+    const schedule = { channelId: "channel", platform: "chzzk", message: "notice", nextAt: Date.now() + 60_000, intervalMinutes: 0 };
+    assert.equal((await api("schedules", { ...schedule, channelId: "wrong" })).status, 400);
+    assert.equal((await api("schedules", { ...schedule, intervalMinutes: -1 })).status, 400);
+    assert.equal((await api("schedules", schedule)).status, 204);
+    const backup = await (await api("backup")).json() as import("../src/core/backup.js").Backup;
+    assert.deepEqual(Object.keys(backup).sort(), ["builtin", "custom", "settings", "version"]);
+    assert.ok(!JSON.stringify(backup).includes("PRIVATE_COOKIE"));
+    assert.equal((await api("backup", { ...backup, custom: [...backup.custom, ...backup.custom] }, "PUT")).status, 400);
+    assert.equal((await api("backup", { ...backup, custom: [{ ...cmd, enabled: true }] }, "PUT")).status, 400);
+    assert.deepEqual(await (await api("backup")).json(), backup);
+    const replacement = { ...backup, custom: [], settings: { ...backup.settings, prefix: "?" }, builtin: { ...backup.builtin, ping: false } };
+    assert.equal((await api("backup", replacement, "PUT")).status, 204);
+    assert.deepEqual(await (await api("backup")).json(), replacement);
+    assert.equal(bot.commands.some((c) => c.name === "ping"), false);
+    assert.equal(credentials.get("chzzk.nidAuth"), "PRIVATE_COOKIE");
+    assert.equal(store.schedules.list().length, 1);
+    assert.equal((await api("backup", backup, "PUT")).status, 204);
+    assert.deepEqual(await (await api("backup")).json(), backup);
+    assert.throws(() => store.restore(backup.settings, [...backup.custom, ...backup.custom], {}));
+    assert.deepEqual(await (await api("backup")).json(), backup);
+    await Promise.all([store.schedules.tick(bot, schedule.nextAt), store.schedules.tick(bot, schedule.nextAt)]);
+    assert.deepEqual(sent, ["Alice $&", "notice"]);
+    assert.equal(store.schedules.list()[0].nextAt, null);
+    assert.equal((await api("schedules/1", undefined, "DELETE")).status, 204);
+    assert.deepEqual(store.schedules.list(), []);
+  } finally {
+    await dashboard.close();
+    await bot.stop();
+    bot.state.dispose();
+  }
+});
+
+test("quota and repeating schedules survive reopening the database and skip missed slots", async (t) => {
+  const { directory, own } = await databaseFixture(t);
+  const path = join(directory, "bot.db");
+  const first = new CommandStore(path);
+  let day = "2026-12-12";
+  const state = new StateStore(() => day, first);
+  state.recordYouTubeCall("list");
+  first.schedules.add({ platform: "twitch", channelId: "channel", label: "Twitch", message: "hello", nextAt: 1000, intervalMinutes: 2 });
+  state.dispose();
+  first.close();
+  const second = own(new CommandStore(path));
+  const restored = new StateStore(() => day, second);
+  const bot = new Bot("!", second, restored);
+  try {
+    assert.equal(restored.snapshot().youtubeQuota.listCalls, 1);
+    day = "2026-12-13";
+    restored.recordYouTubeCall("insert");
+    assert.equal(restored.snapshot().youtubeQuota.listCalls, 0);
+    assert.equal(second.loadQuota("2026-12-12")?.listCalls, 1);
+    const send = t.mock.method(bot, "sendAnnouncement", async () => {});
+    await second.schedules.tick(bot, 311_000);
+    assert.equal(send.mock.callCount(), 0);
+    assert.equal(second.schedules.list()[0].nextAt, 361_000);
+    await second.schedules.tick(bot, 361_100);
+    assert.equal(send.mock.callCount(), 1);
+    assert.equal(second.schedules.list()[0].nextAt, 481_000);
+    await bot.stop();
+    await second.schedules.tick(bot, 481_000);
+    assert.equal(send.mock.callCount(), 1);
+  } finally { restored.dispose(); }
+});
+
 test("message events are immediate, status counts are batched, disposal cancels pending updates", (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const state = new StateStore();
@@ -750,4 +851,29 @@ test("message events are immediate, status counts are batched, disposal cancels 
   state.dispose();
   t.mock.timers.tick(250);
   assert.equal(changes, 1);
+});
+
+test("deleting an announcement while it waits for a send slot cancels delivery", async (t) => {
+  const { directory, own } = await databaseFixture(t);
+  const store = own(new CommandStore(join(directory, "bot.db")));
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const sent: string[] = [];
+  const bot = new Bot("!", store).addAdapter({
+    platform: "twitch", connect: async () => {}, disconnect: async () => {},
+    onMessage: () => {}, send: async (_, text) => { sent.push(text); },
+  });
+  try {
+    await bot.start();
+    await bot.sendAnnouncement("twitch", "channel", "first");
+    await bot.sendAnnouncement("twitch", "channel", "second");
+    store.schedules.add({ platform: "twitch", channelId: "channel", label: "Twitch", message: "cancelled", nextAt: 1000, intervalMinutes: 0 });
+    const pending = store.schedules.tick(bot, 1000);
+    store.schedules.remove(store.schedules.list()[0].id);
+    t.mock.timers.tick(1500);
+    await pending;
+    assert.deepEqual(sent, ["first", "second"]);
+  } finally {
+    await bot.stop();
+    bot.state.dispose();
+  }
 });

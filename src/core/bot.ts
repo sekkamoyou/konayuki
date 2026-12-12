@@ -37,6 +37,11 @@ export class Bot {
   get commands(): Command[] { return this.router.list(); }
   listBuiltins(): Array<{ command: Command; enabled: boolean }> { return this.router.listBuiltins(); }
   reloadCustom(): void { this.router.replaceCustom(this.store?.listCustom() ?? []); }
+  reloadCommands(): void {
+    const saved = this.store?.listBuiltinEnabled() ?? {};
+    for (const { command } of this.listBuiltins()) this.router.setBuiltinEnabled(command.name, saved[command.name] ?? true);
+    this.reloadCustom();
+  }
   setBuiltinEnabled(name: string, enabled: boolean): void { this.store?.setBuiltinEnabled(name, enabled); this.router.setBuiltinEnabled(name, enabled); }
   setPrefix(prefix: string): void { this.router.setPrefix(prefix); }
 

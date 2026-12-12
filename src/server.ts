@@ -9,7 +9,10 @@ import { isPlaceholderDashboardToken, parseBroadcasters, type AppConfig, type Da
 import { parseChzzkCookieBlob } from "./core/chzzkCookies.js";
 import type { Bot } from "./core/bot.js";
 import type { CommandStore, CommandSettings } from "./core/commandStore.js";
+import { CommandRouter } from "./core/commandRouter.js";
 import { assertNoCommandConflicts, parseCommand } from "./core/commandValidation.js";
+import { parseSettings, parseBackup, type Backup } from "./core/backup.js";
+import { parseSchedule, targets } from "./core/schedules.js";
 import type { CredentialStore } from "./core/credentialStore.js";
 import { OAuthStateRegistry } from "./core/oauthState.js";
 import { TokenStore } from "./core/tokenStore.js";
@@ -72,7 +75,9 @@ export function startDashboard(config: DashboardConfig, bot: Bot, store: Command
     if (!token || !timingSafeEqual(createHash("sha256").update(token).digest(), tokenDigest)) { response.status(401).json({ error: "unauthorized" }); return; }
     next();
   };
-  app.use("/api", auth, express.json());
+  app.use("/api", auth);
+  app.use("/api/backup", express.json({ limit: "5mb" }));
+  app.use("/api", express.json());
   app.get("/api/connect", async (_request, response) => response.json(await connectionStatus(hooks.credentials, hooks.getConfig(), bot, boundPort)));
   app.put("/api/connect/:platform", async (request, response) => {
     if (!isPlatform(request.params.platform)) { response.sendStatus(404); return; }
@@ -223,13 +228,66 @@ export function startDashboard(config: DashboardConfig, bot: Bot, store: Command
     } catch (error) { response.status(409).json({ error: String(error) }); }
   });
   app.delete("/api/commands/:id", (request, response) => { const removed = store.deleteCustom(Number(request.params.id)); bot.reloadCustom(); response.sendStatus(removed ? 204 : 404); });
-  app.get("/api/settings", (_request, response) => {
+  const currentSettings = () => {
     const current = hooks.getConfig();
-    response.json(store.getSettings(current.prefix, current.youtubePollingEnabled ?? true));
-  });
+    return store.getSettings(current.prefix, current.youtubePollingEnabled ?? true);
+  };
+  const applySettings = (settings: CommandSettings) => {
+    bot.setPrefix(settings.prefix);
+    hooks.onYouTubePollingChange?.(settings.youtubePollingEnabled);
+    hooks.onViewerCountChange?.(settings.viewerCountEnabled);
+  };
+  app.get("/api/settings", (_request, response) => response.json(currentSettings()));
   app.put("/api/settings", (request, response) => {
-    const settings = parseSettings(request.body); if (!settings) { response.status(400).json({ error: "invalid settings" }); return; }
-    store.setSettings(settings); bot.setPrefix(settings.prefix); hooks.onYouTubePollingChange?.(settings.youtubePollingEnabled); hooks.onViewerCountChange?.(settings.viewerCountEnabled); response.json(settings);
+    const settings = parseSettings(request.body);
+    if (!settings) { response.status(400).json({ error: "접두사와 설정값을 확인하세요." }); return; }
+    store.setSettings(settings);
+    applySettings(settings);
+    response.json(settings);
+  });
+  app.post("/api/preview", async (request, response) => {
+    const { text, platform, author, channelId, isPrivileged } = request.body ?? {};
+    if (!isPlatform(platform) || typeof text !== "string" || typeof author !== "string" ||
+        typeof channelId !== "string" || typeof isPrivileged !== "boolean") { response.sendStatus(400); return; }
+    const router = new CommandRouter(currentSettings().prefix);
+    for (const { command, enabled } of bot.listBuiltins()) {
+      router.register(command);
+      router.setBuiltinEnabled(command.name, enabled);
+    }
+    router.replaceCustom(store.listCustom());
+    const replies: string[] = [];
+    const handled = await router.handle({ text, platform, author, channelId, isPrivileged, authorId: "preview", raw: null },
+      async (reply) => { replies.push(reply); });
+    response.json({ handled, replies });
+  });
+  app.get("/api/backup", (_request, response) => {
+    const backup: Backup = {
+      version: 1, settings: currentSettings(),
+      custom: store.listCustom().map(({ id: _id, ...command }) => command),
+      builtin: Object.fromEntries(bot.listBuiltins().map(({ command, enabled }) => [command.name, enabled])),
+    };
+    response.set("Cache-Control", "no-store").json(backup);
+  });
+  app.put("/api/backup", (request, response) => {
+    let backup: Backup;
+    try { backup = parseBackup(request.body, builtinCommands()); }
+    catch (error) { response.status(400).json({ error: String(error) }); return; }
+    store.restore(backup.settings, backup.custom, backup.builtin);
+    bot.reloadCommands();
+    applySettings(backup.settings);
+    response.sendStatus(204);
+  });
+  app.get("/api/schedules", (_request, response) => {
+    response.json({ targets: targets(hooks.getConfig(), bot), schedules: store.schedules.list() });
+  });
+  app.post("/api/schedules", (request, response) => {
+    const input = parseSchedule(request.body, targets(hooks.getConfig(), bot));
+    if (!input) { response.status(400).json({ error: "채팅방, 메시지, 미래의 예약 시각과 반복 간격을 확인하세요." }); return; }
+    store.schedules.add(input);
+    response.sendStatus(204);
+  });
+  app.delete("/api/schedules/:id", (request, response) => {
+    response.sendStatus(store.schedules.remove(Number(request.params.id)) ? 204 : 404);
   });
   app.put("/api/youtube/streams/:liveChatId", (request, response) => {
     if (typeof request.body.enabled !== "boolean") { response.status(400).json({ error: "enabled must be boolean" }); return; }
@@ -317,15 +375,6 @@ async function startLoopbackServers(app: Express, port: number, onBound: (actual
       return closing;
     },
   };
-}
-
-function parseSettings(value: unknown): CommandSettings | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const input = value as Record<string, unknown>;
-  if (typeof input.prefix !== "string" || !input.prefix || input.prefix.length > 10 || typeof input.platformEnabled !== "object" || input.platformEnabled === null || typeof input.youtubePollingEnabled !== "boolean" || typeof input.viewerCountEnabled !== "boolean") return undefined;
-  const enabled = input.platformEnabled as Record<string, unknown>;
-  if (!PLATFORMS.every((platform) => typeof enabled[platform] === "boolean")) return undefined;
-  return { prefix: input.prefix, platformEnabled: enabled as Record<Platform, boolean>, youtubePollingEnabled: input.youtubePollingEnabled, viewerCountEnabled: input.viewerCountEnabled };
 }
 
 export function getTwitchOAuthCredentials(credentials: CredentialStore, config: AppConfig): { clientId: string; clientSecret: string } {

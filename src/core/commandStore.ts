@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Platform } from "./types.js";
 import type { YouTubeQuota } from "./state.js";
+import { Schedules } from "./schedules.js";
 
 export interface CustomCommand {
   id: number;
@@ -26,6 +27,7 @@ export interface CommandSettings {
 
 export class CommandStore {
   private readonly db: Database.Database;
+  readonly schedules: Schedules;
 
   constructor(path = "./data/konayuki.db") {
     mkdirSync(dirname(path), { recursive: true });
@@ -45,6 +47,7 @@ export class CommandStore {
       CREATE TABLE IF NOT EXISTS youtube_quota (day TEXT PRIMARY KEY, totals TEXT NOT NULL);
     `);
     this.migrate();
+    this.schedules = new Schedules(this.db);
   }
 
   close(): void { this.db.close(); }
@@ -56,6 +59,15 @@ export class CommandStore {
 
   saveQuota(quota: YouTubeQuota): void {
     this.db.prepare("INSERT OR REPLACE INTO youtube_quota (day, totals) VALUES (?, ?)").run(quota.day, JSON.stringify(quota));
+  }
+
+  restore(settings: CommandSettings, custom: Omit<CustomCommand, "id">[], builtin: Record<string, boolean>): void {
+    this.db.transaction(() => {
+      this.db.exec("DELETE FROM custom_commands; DELETE FROM builtin_commands");
+      for (const command of custom) this.createCustom(command);
+      for (const [name, enabled] of Object.entries(builtin)) this.setBuiltinEnabled(name, enabled);
+      this.setSettings(settings);
+    })();
   }
 
   /** 이전 버전 DB 에 없던 컬럼을 채운다. CREATE TABLE IF NOT EXISTS 로는 컬럼이 추가되지 않는다. */
