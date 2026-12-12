@@ -1,0 +1,24 @@
+.tool-form, .tool-result {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.tool-form .ny-input { min-width: 0; width: 100%; }
+.tool-form .hint { margin: 0; line-height: 1.65; }
+.tool-pair {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(min(136px, 100%), 1fr));
+}
+.tool-result {
+  padding: 12px 14px;
+  gap: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 14px;
+}
+.tool-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }

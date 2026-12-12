@@ -103,14 +103,6 @@ p {
   border-radius: 11px;
 }
 
-.brand-caption {
-  margin-left: 10px;
-  padding-left: 20px;
-  border-left: 1px solid var(--border-strong);
-  color: var(--text-3);
-  font-size: 13px;
-}
-
 .topbar-actions {
   display: flex;
   align-items: center;
@@ -141,16 +133,6 @@ p {
   gap: clamp(16px, 2vw, 22px);
 }
 
-.page-heading {
-  padding: 4px 0 8px;
-}
-
-.page-heading p {
-  margin-top: 6px;
-  color: var(--text-2);
-  font-size: 14px;
-}
-
 /* 열 묶음: 내부는 항상 세로 스택 */
 .col {
   display: grid;
@@ -160,15 +142,13 @@ p {
 }
 
 /* 넓은 화면에서는 2열로 배치해 스크롤을 줄인다.
-   상태 스트립과 전체 폭 패널은 항상 두 열을 차지한다. */
+   플랫폼 현황과 오류 안내는 두 열을 차지한다. */
 @media (min-width: 1100px) {
   .shell {
     grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
     align-items: start;
   }
 
-  .page-heading,
-  .statusbar,
   .panel-wide {
     grid-column: 1 / -1;
   }
@@ -332,15 +312,66 @@ p {
   gap: 4px;
 }
 
-/* ── 상태 스트립 ─────────────────────────────────
-   상시 확인해야 하는 연결 상태·쿼터를 한 줄로 압축해 항상 보이게 한다. */
-.statusbar {
+/* 플랫폼 현황과 계정 설정은 같은 열을 사용한다. */
+.connections {
+  --connection-padding: clamp(14px, 2vw, 22px);
+  min-width: 0;
+}
+
+.statusbar,
+.connection-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  padding: 16px 8px;
-  background: var(--surface);
-  border: 1px solid var(--border);
+}
+
+.statusbar {
+  position: relative;
+  min-height: 66px;
+  padding-block: 14px;
   border-radius: var(--radius);
+}
+
+.statusbar:has(.connection-toggle[aria-expanded="true"]) {
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+/* 도움말은 토글과 별개의 버튼으로 위에 둔다. */
+.connection-toggle {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 16px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+}
+
+.connection-toggle svg {
+  transition: transform var(--dur-base) var(--ease-out);
+}
+
+.connection-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.connection-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .connection-toggle:hover {
+    color: var(--accent-text);
+  }
+
+  .statusbar:has(.connection-toggle:hover) {
+    background: var(--control-hover);
+  }
 }
 
 .statusbar-item {
@@ -349,7 +380,11 @@ p {
   flex-wrap: wrap;
   min-width: 0;
   gap: 8px;
-  padding: 4px 18px;
+  padding-inline: var(--connection-padding);
+}
+
+.statusbar-item:last-child {
+  padding-right: 44px;
 }
 
 .statusbar-item + .statusbar-item {
@@ -357,8 +392,6 @@ p {
 }
 
 .statusbar-name {
-  font-size: 13px;
-  font-weight: 650;
   /* 좁아지면 이 요소만 줄어들며 말줄임 — 예전에는 그냥 밖으로 넘쳤다. */
   min-width: 0;
   overflow: hidden;
@@ -390,11 +423,6 @@ p {
   color: var(--text-3);
 }
 
-.statusbar-count small {
-  font-weight: 400;
-  color: var(--text-3);
-}
-
 .statusbar .pill {
   margin-left: 0;
 }
@@ -402,6 +430,11 @@ p {
 /* ── 상태 배지 · 진행 바 ─────────────────────────── */
 .pill {
   margin-left: auto;
+}
+
+.pill[data-state="readonly"] {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .pill[data-state="connected"] {
@@ -471,6 +504,15 @@ p {
   background: var(--surface-2);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
+}
+
+.cmd-fields {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
 }
 
 .form-grid {
@@ -886,10 +928,6 @@ p {
   color: var(--text-2);
 }
 
-.empty small {
-  font-size: 12px;
-}
-
 /* ── 알림 배너 / 토스트 ──────────────────────────── */
 .banner {
   display: flex;
@@ -985,7 +1023,6 @@ p {
 
 .gate-card h1 {
   font-size: 28px;
-  margin-bottom: 6px;
 }
 
 .gate-card form {
@@ -1016,7 +1053,6 @@ p {
 
 /* ── 반응형 ──────────────────────────────────────── */
 @media (max-width: 720px) {
-  .brand-caption,
   .uptime {
     display: none;
   }
@@ -1052,32 +1088,36 @@ p {
     max-height: 360px;
   }
 
-  /* 플랫폼과 상태 문구를 좁은 화면에서도 함께 읽을 수 있게 쌓는다. */
-  .statusbar {
-    gap: 6px;
-    padding: 6px;
+  .connections {
+    --connection-padding: 16px;
   }
 
+  .connection-grid {
+    display: block;
+  }
+
+  .statusbar {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 56px;
+    padding-block: 6px;
+    border-radius: 0;
+  }
+
+  .statusbar:first-child {
+    border-radius: var(--radius) var(--radius) 0 0;
+  }
+
+  .statusbar:not(:first-child) {
+    border-top: 1px solid var(--border);
+  }
 
   .statusbar-item {
-    gap: 6px;
-    padding: 8px 4px;
-    justify-content: center;
+    gap: 4px 6px;
   }
 
-  /* 다중 스트림 세부 정보는 도움말에서 확인한다. */
   .statusbar-item .tag {
     display: none;
   }
-
-  .statusbar-item .pill {
-    justify-content: center;
-    flex-basis: 100%;
-    padding: 3px 5px;
-    white-space: normal;
-  }
-
-
 
   /* 좁은 화면에서는 필터와 토글을 위아래로 */
   .feed-time-toggle {
@@ -1139,17 +1179,6 @@ p {
     height: 30px;
   }
 
-  .statusbar-item {
-    flex-direction: column;
-    flex-wrap: nowrap;
-    justify-content: flex-start;
-  }
-
-  .statusbar-item .pill {
-    flex-basis: auto;
-    width: 100%;
-  }
-
   .feed-toolbar .ny-chip {
     padding-inline: var(--space-2);
   }
@@ -1165,34 +1194,19 @@ p {
   }
 }
 
-.connection-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
-}
-
-.connection-card {
+.connection-card:not([hidden]) {
   display: flex;
   flex-direction: column;
-  align-items: stretch;
   gap: 14px;
   min-width: 0;
+  margin: 0;
+  padding: var(--connection-padding);
+  border: 0;
+  border-top: 1px solid var(--border);
 }
 
-.connection-card + .connection-card {
+.connection-card + .connection-card:not([hidden]) {
   border-left: 1px solid var(--border);
-  padding-left: 24px;
-}
-
-.connection-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-
-.connection-head .pill {
-  margin-left: auto;
 }
 
 .connection-card textarea {
@@ -1228,6 +1242,12 @@ p {
   overflow-wrap: anywhere;
 }
 
+ul.connection-note {
+  margin: 0;
+  padding-left: 1.25em;
+  list-style: disc;
+}
+
 .redirect-uri {
   display: flex;
   align-items: flex-start;
@@ -1242,16 +1262,4 @@ p {
 
 .redirect-uri button {
   flex: none;
-}
-
-@media (max-width: 720px) {
-  .connection-grid {
-    grid-template-columns: 1fr;
-  }
-
-  .connection-card + .connection-card {
-    border-left: none;
-    border-top: 1px solid var(--border);
-    padding: 24px 0 0;
-  }
 }
