@@ -8,7 +8,8 @@ import { ChzzkVerificationError, verifyChzzkLogin } from "./adapters/chzzk.js";
 import { isPlaceholderDashboardToken, parseBroadcasters, type AppConfig, type DashboardConfig } from "./config.js";
 import { parseChzzkCookieBlob } from "./core/chzzkCookies.js";
 import type { Bot } from "./core/bot.js";
-import type { CommandStore, CommandSettings, CustomCommand } from "./core/commandStore.js";
+import type { CommandStore, CommandSettings } from "./core/commandStore.js";
+import { assertNoCommandConflicts, parseCommand } from "./core/commandValidation.js";
 import type { CredentialStore } from "./core/credentialStore.js";
 import { OAuthStateRegistry } from "./core/oauthState.js";
 import { TokenStore } from "./core/tokenStore.js";
@@ -197,16 +198,29 @@ export function startDashboard(config: DashboardConfig, bot: Bot, store: Command
     await bot.setActive(request.body.active);
     response.json({ ...bot.state.snapshot(), active: bot.active });
   });
+  const builtinCommands = () => bot.listBuiltins().map(({ command }) => command);
   app.get("/api/commands", (_request, response) => response.json({ custom: store.listCustom(), builtin: bot.listBuiltins().map(({ command, enabled }) => ({ name: command.name, aliases: command.aliases ?? [], description: command.description, enabled })) }));
   app.post("/api/commands", (request, response) => {
     const input = parseCommand(request.body);
     if (!input) { response.status(400).json({ error: "invalid command" }); return; }
-    try { const command = store.createCustom(input); bot.reloadCustom(); response.status(201).json(command); } catch (error) { response.status(409).json({ error: String(error) }); }
+    try {
+      assertNoCommandConflicts(input, store.listCustom(), builtinCommands());
+      const command = store.createCustom(input);
+      bot.reloadCustom();
+      response.status(201).json(command);
+    } catch (error) { response.status(409).json({ error: String(error) }); }
   });
-  app.put("/api/commands/builtin/:name", (request, response) => { if (typeof request.body.enabled !== "boolean") { response.sendStatus(400); return; } bot.setBuiltinEnabled(request.params.name, request.body.enabled); response.sendStatus(204); });
+  app.put("/api/commands/builtin/:name", (request, response) => { if (typeof request.body?.enabled !== "boolean" || !builtinCommands().some((command) => command.name === request.params.name)) { response.sendStatus(400); return; } bot.setBuiltinEnabled(request.params.name, request.body.enabled); response.sendStatus(204); });
   app.put("/api/commands/:id", (request, response) => {
     const input = parseCommand(request.body); if (!input) { response.status(400).json({ error: "invalid command" }); return; }
-    try { const command = store.updateCustom(Number(request.params.id), input); bot.reloadCustom(); command ? response.json(command) : response.sendStatus(404); } catch (error) { response.status(409).json({ error: String(error) }); }
+    const id = Number(request.params.id);
+    if (!store.getCustom(id)) { response.sendStatus(404); return; }
+    try {
+      assertNoCommandConflicts(input, store.listCustom().filter((item) => item.id !== id), builtinCommands());
+      const command = store.updateCustom(id, input);
+      bot.reloadCustom();
+      response.json(command);
+    } catch (error) { response.status(409).json({ error: String(error) }); }
   });
   app.delete("/api/commands/:id", (request, response) => { const removed = store.deleteCustom(Number(request.params.id)); bot.reloadCustom(); response.sendStatus(removed ? 204 : 404); });
   app.get("/api/settings", (_request, response) => {
@@ -303,21 +317,6 @@ async function startLoopbackServers(app: Express, port: number, onBound: (actual
       return closing;
     },
   };
-}
-
-function parseCommand(value: unknown): Omit<CustomCommand, "id"> | undefined {
-  if (!value || typeof value !== "object") return undefined;
-  const input = value as Record<string, unknown>;
-  if (typeof input.trigger !== "string" || !input.trigger.trim() || /\s/.test(input.trigger) || typeof input.response !== "string") return undefined;
-  const platforms = Array.isArray(input.platforms) && input.platforms.every((platform) => typeof platform === "string" && PLATFORMS.includes(platform as Platform)) ? input.platforms as Platform[] : [];
-  // 별칭: 공백 없는 문자열만, 트리거와 겹치거나 서로 중복되면 제거
-  const seen = new Set([input.trigger.trim().toLowerCase()]);
-  const aliases = (Array.isArray(input.aliases) ? input.aliases : [])
-    .filter((alias): alias is string => typeof alias === "string")
-    .map((alias) => alias.trim())
-    .filter((alias) => alias.length > 0 && !/\s/.test(alias))
-    .filter((alias) => { const key = alias.toLowerCase(); if (seen.has(key)) return false; seen.add(key); return true; });
-  return { trigger: input.trigger, aliases, response: input.response, enabled: input.enabled !== false, privilegedOnly: input.privilegedOnly === true, cooldownSec: Number.isInteger(input.cooldownSec) && Number(input.cooldownSec) >= 0 ? Number(input.cooldownSec) : 0, platforms };
 }
 
 function parseSettings(value: unknown): CommandSettings | undefined {
