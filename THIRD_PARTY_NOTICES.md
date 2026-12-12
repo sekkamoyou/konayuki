@@ -6,9 +6,9 @@ The sections below cover third-party components included in the Konayuki source 
 
 ## neyuki
 
-배포 CSS인 `tokens.css`, `type.css`, `primitives.css`를 neyuki의 `60d40cb` 커밋에서 가져왔습니다. 저작권은 2026 Inho Kim에게 있으며 MIT 라이선스를 따릅니다. 소스에는 `web/public/neyuki-license.txt`, ZIP에는 `THIRD_PARTY_LICENSES/NEYUKI-LICENSE.txt`가 포함됩니다.
+배포 CSS인 `tokens.css`, `type.css`, `primitives.css`를 neyuki 0.3.1의 `fc72750` 커밋에서 가져왔습니다. 저작권은 2026 Inho Kim에게 있으며 MIT 라이선스를 따릅니다. 소스에는 `web/public/neyuki-license.txt`, ZIP에는 `THIRD_PARTY_LICENSES/NEYUKI-LICENSE.txt`가 포함됩니다.
 
-The `tokens.css`, `type.css`, and `primitives.css` files come from neyuki commit `60d40cb`. Copyright © 2026 Inho Kim. MIT license. A copy of the license is included as `web/public/neyuki-license.txt` in source and `THIRD_PARTY_LICENSES/NEYUKI-LICENSE.txt` in the ZIP. [neyuki](https://github.com/sekkamoyou/neyuki) · [Pinned source](https://github.com/sekkamoyou/neyuki/tree/60d40cb761eeecd8f451a74f7740d3801af0d210/css)
+The `tokens.css`, `type.css`, and `primitives.css` files come from neyuki 0.3.1, commit `fc72750`. Copyright © 2026 Inho Kim. MIT license. A copy of the license is included as `web/public/neyuki-license.txt` in source and `THIRD_PARTY_LICENSES/NEYUKI-LICENSE.txt` in the ZIP. [neyuki](https://github.com/sekkamoyou/neyuki) · [Pinned source](https://github.com/sekkamoyou/neyuki/tree/fc72750d5cc2c18e39199e42485241a6b7191963/css)
 
 ## Pretendard JP
 

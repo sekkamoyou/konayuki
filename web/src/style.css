@@ -1178,10 +1178,6 @@ p {
     width: 30px;
     height: 30px;
   }
-
-  .feed-toolbar .ny-chip {
-    padding-inline: var(--space-2);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
