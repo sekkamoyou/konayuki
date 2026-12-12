@@ -1,6 +1,6 @@
 {
   "name": "konayuki",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Chzzk / Twitch / YouTube 통합 채팅 명령어 봇",
   "type": "module",
